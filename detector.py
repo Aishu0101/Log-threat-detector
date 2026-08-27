@@ -12,16 +12,21 @@ correlation rules similar to what a SIEM (Wazuh/Splunk/Elastic) would run:
      flagged for failed attempts.
 
 Usage:
-    python detector.py --log sample_logs/auth.log
+    python detector.py --log auth.log
 
 Outputs alerts as readable text and as alerts.json (SIEM-ingestible shape).
+Exits non-zero when the log cannot be read/parsed or alerts cannot be written.
 """
 
 import re
+import sys
 import json
+import logging
 import argparse
 from datetime import datetime
 from collections import defaultdict
+
+log = logging.getLogger("log-threat-detector")
 
 LOG_PATTERN = re.compile(
     r"^(?P<timestamp>\w{3}\s+\d{1,2}\s\d{2}:\d{2}:\d{2})\s+\S+\s+sshd\[\d+\]:\s+"
@@ -36,22 +41,73 @@ LOW_SLOW_THRESHOLD = 10        # failed attempts...
 LOW_SLOW_WINDOW_SEC = 3600     # ...within this many seconds (1 hour)
 COMPROMISE_LOOKBACK_SEC = 600  # success within this long after a flagged IP's failures
 
+DEFAULT_ALERT_OUTPUT = "alerts.json"
+
+MAX_MALFORMED_TIMESTAMPS_LOGGED = 10
+
+
+class DetectorError(Exception):
+    """Raised for conditions that should abort the run with a clear message."""
+
 
 def parse_log(path, year=2026):
+    """Parse an OpenSSH auth log into sorted auth events.
+
+    Raises DetectorError if the file cannot be read or contains no
+    recognisable auth lines: a log where nothing matched LOG_PATTERN almost
+    always means the wrong file or an unsupported format, not "no threats".
+    """
     events = []
-    with open(path) as f:
-        for line in f:
-            m = LOG_PATTERN.match(line.strip())
-            if not m:
-                continue
-            d = m.groupdict()
-            ts = datetime.strptime(f"{d['timestamp']} {year}", "%b %d %H:%M:%S %Y")
-            events.append({
-                "timestamp": ts,
-                "result": d["result"],
-                "user": d["user"],
-                "ip": d["ip"],
-            })
+    unmatched = 0
+    malformed_timestamps = 0
+    total = 0
+
+    try:
+        handle = open(path, encoding="utf-8", errors="replace")
+    except OSError as exc:
+        raise DetectorError(f"cannot read log file {path!r}: {exc}") from exc
+
+    try:
+        with handle as f:
+            for lineno, line in enumerate(f, start=1):
+                total += 1
+                m = LOG_PATTERN.match(line.strip())
+                if not m:
+                    unmatched += 1
+                    continue
+                d = m.groupdict()
+                try:
+                    ts = datetime.strptime(f"{d['timestamp']} {year}", "%b %d %H:%M:%S %Y")
+                except ValueError as exc:
+                    malformed_timestamps += 1
+                    if malformed_timestamps <= MAX_MALFORMED_TIMESTAMPS_LOGGED:
+                        log.warning("%s:%d: skipping unparsable timestamp %r (%s)",
+                                    path, lineno, d["timestamp"], exc)
+                    continue
+                events.append({
+                    "timestamp": ts,
+                    "result": d["result"],
+                    "user": d["user"],
+                    "ip": d["ip"],
+                })
+    except OSError as exc:
+        raise DetectorError(f"error while reading log file {path!r}: {exc}") from exc
+
+    if malformed_timestamps > MAX_MALFORMED_TIMESTAMPS_LOGGED:
+        log.warning("%s: %d lines total had unparsable timestamps",
+                    path, malformed_timestamps)
+    if not events:
+        raise DetectorError(
+            f"no SSH auth events parsed from {path!r} "
+            f"({total} lines read, {unmatched} did not match the expected "
+            f"OpenSSH 'Accepted/Failed password' format, "
+            f"{malformed_timestamps} had unparsable timestamps) — "
+            "check the path and log format"
+        )
+    if unmatched:
+        log.info("%s: ignored %d/%d lines that are not password auth events",
+                 path, unmatched, total)
+
     events.sort(key=lambda e: e["timestamp"])
     return events
 
@@ -102,8 +158,21 @@ def detect_compromise(events):
     return alerts
 
 
-def run(log_path):
-    events = parse_log(log_path)
+def write_alerts(alerts, path):
+    """Serialise alerts to JSON, failing loudly if the file cannot be written."""
+    try:
+        payload = json.dumps(alerts, indent=2, default=str)
+    except (TypeError, ValueError) as exc:
+        raise DetectorError(f"cannot serialise alerts to JSON: {exc}") from exc
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(payload)
+    except OSError as exc:
+        raise DetectorError(f"cannot write alerts to {path!r}: {exc}") from exc
+
+
+def run(log_path, output_path=DEFAULT_ALERT_OUTPUT, year=2026):
+    events = parse_log(log_path, year=year)
     failed_by_ip = defaultdict(list)
     for e in events:
         if e["result"] == "Failed":
@@ -119,18 +188,29 @@ def run(log_path):
     for a in alerts:
         print(f"[{a['severity'].upper():8s}] {a['rule']:24s} -> {json.dumps(a, default=str)}")
 
-    with open("alerts.json", "w") as f:
-        json.dump(alerts, f, indent=2, default=str)
+    write_alerts(alerts, output_path)
 
     return alerts
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("--log", default="sample_logs/auth.log")
-    args = parser.parse_args()
-    run(args.log)
+    parser.add_argument("--log", default="auth.log")
+    parser.add_argument("--out", default=DEFAULT_ALERT_OUTPUT,
+                        help="where to write the JSON alert feed")
+    parser.add_argument("--year", type=int, default=2026,
+                        help="year to assume for OpenSSH timestamps (they omit it)")
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s: %(message)s",
+                        stream=sys.stderr)
+    try:
+        run(args.log, args.out, args.year)
+    except DetectorError as exc:
+        log.error("%s", exc)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

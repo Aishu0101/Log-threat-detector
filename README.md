@@ -21,10 +21,18 @@ a Slack webhook, or a ticketing system.
 
 ```bash
 pip install -r requirements.txt   # stdlib only — no dependencies required
-python detector.py --log sample_logs/auth.log
+python detector.py --log auth.log
 ```
 
-A synthetic `sample_logs/auth.log` (OpenSSH auth.log format) is bundled,
+Optional flags: `--out` (where the JSON alert feed is written, default
+`alerts.json`) and `--year` (OpenSSH timestamps omit the year).
+
+The detector exits `0` on a successful run and `1` with an error on stderr
+when the log cannot be read, contains no recognisable SSH auth lines, or the
+alert feed cannot be written — so a broken pipeline never looks like a clean
+"0 alerts" result.
+
+A synthetic `auth.log` (OpenSSH auth.log format) is bundled,
 containing: normal logins, a fast brute-force burst, a low-and-slow
 attack from a second IP, and a successful login immediately following
 the burst (simulated compromise).
