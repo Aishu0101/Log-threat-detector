@@ -21,10 +21,10 @@ a Slack webhook, or a ticketing system.
 
 ```bash
 pip install -r requirements.txt   # stdlib only — no dependencies required
-python detector.py --log sample_logs/auth.log
+python detector.py --log auth.log --output alerts.json
 ```
 
-A synthetic `sample_logs/auth.log` (OpenSSH auth.log format) is bundled,
+A synthetic `auth.log` (OpenSSH auth.log format) is bundled,
 containing: normal logins, a fast brute-force burst, a low-and-slow
 attack from a second IP, and a successful login immediately following
 the burst (simulated compromise).
@@ -34,7 +34,11 @@ the burst (simulated compromise).
 Point `--log` at any real OpenSSH `auth.log` / `secure` file. The regex
 in `LOG_PATTERN` matches standard `Accepted password` / `Failed password`
 lines; extend it for `Failed publickey`, `Invalid user`, or other
-services (RDP, web app login) by adding new patterns.
+services (RDP, web app login) by adding new patterns. Malformed timestamps,
+IPv4 addresses, ports, and oversized lines are ignored.
+
+`--output` defaults to `alerts.json`. Alert files are written atomically
+with owner-only permissions, and symbolic-link output targets are rejected.
 
 ## Tuning
 
