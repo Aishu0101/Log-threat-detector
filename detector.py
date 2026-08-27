@@ -21,7 +21,15 @@ import re
 import json
 import argparse
 from datetime import datetime
-from collections import defaultdict
+
+from log_utils import (
+    group_by,
+    iso,
+    make_alert,
+    sort_by_time,
+    within_window,
+    write_json,
+)
 
 LOG_PATTERN = re.compile(
     r"^(?P<timestamp>\w{3}\s+\d{1,2}\s\d{2}:\d{2}:\d{2})\s+\S+\s+sshd\[\d+\]:\s+"
@@ -52,29 +60,26 @@ def parse_log(path, year=2026):
                 "user": d["user"],
                 "ip": d["ip"],
             })
-    events.sort(key=lambda e: e["timestamp"])
-    return events
+    return sort_by_time(events)
 
 
 def detect_rate_bursts(failed_by_ip, threshold, window_sec, rule_name):
     alerts = []
     for ip, events in failed_by_ip.items():
-        events = sorted(events, key=lambda e: e["timestamp"])
         window = []
-        for e in events:
+        for e in sort_by_time(events):
             window.append(e)
-            window = [w for w in window if (e["timestamp"] - w["timestamp"]).total_seconds() <= window_sec]
+            window = within_window(window, e["timestamp"], window_sec)
             if len(window) >= threshold:
-                alerts.append({
-                    "rule": rule_name,
-                    "severity": "high" if rule_name == "brute_force_burst" else "medium",
-                    "source_ip": ip,
-                    "attempt_count": len(window),
-                    "window_seconds": window_sec,
-                    "first_seen": window[0]["timestamp"].isoformat(),
-                    "last_seen": window[-1]["timestamp"].isoformat(),
-                    "usernames_tried": sorted(set(w["user"] for w in window)),
-                })
+                alerts.append(make_alert(
+                    rule_name,
+                    ip,
+                    attempt_count=len(window),
+                    window_seconds=window_sec,
+                    first_seen=iso(window[0]["timestamp"]),
+                    last_seen=iso(window[-1]["timestamp"]),
+                    usernames_tried=sorted(set(w["user"] for w in window)),
+                ))
                 window = []  # avoid duplicate overlapping alerts for the same burst
     return alerts
 
@@ -82,32 +87,27 @@ def detect_rate_bursts(failed_by_ip, threshold, window_sec, rule_name):
 def detect_compromise(events):
     """Flag successful logins shortly after that same IP had failed attempts."""
     alerts = []
-    failed_recent = defaultdict(list)
+    failed_by_ip = group_by(events, "ip", lambda e: e["result"] == "Failed")
     for e in events:
-        ip = e["ip"]
-        if e["result"] == "Failed":
-            failed_recent[ip].append(e["timestamp"])
-        elif e["result"] == "Accepted":
-            recent_fails = [t for t in failed_recent.get(ip, [])
-                             if (e["timestamp"] - t).total_seconds() <= COMPROMISE_LOOKBACK_SEC]
-            if len(recent_fails) >= 3:
-                alerts.append({
-                    "rule": "post_bruteforce_success",
-                    "severity": "critical",
-                    "source_ip": ip,
-                    "user": e["user"],
-                    "login_time": e["timestamp"].isoformat(),
-                    "preceding_failures": len(recent_fails),
-                })
+        if e["result"] != "Accepted":
+            continue
+        recent_fails = within_window(
+            failed_by_ip.get(e["ip"], []), e["timestamp"], COMPROMISE_LOOKBACK_SEC
+        )
+        if len(recent_fails) >= 3:
+            alerts.append(make_alert(
+                "post_bruteforce_success",
+                e["ip"],
+                user=e["user"],
+                login_time=iso(e["timestamp"]),
+                preceding_failures=len(recent_fails),
+            ))
     return alerts
 
 
 def run(log_path):
     events = parse_log(log_path)
-    failed_by_ip = defaultdict(list)
-    for e in events:
-        if e["result"] == "Failed":
-            failed_by_ip[e["ip"]].append(e)
+    failed_by_ip = group_by(events, "ip", lambda e: e["result"] == "Failed")
 
     alerts = []
     alerts += detect_rate_bursts(failed_by_ip, BRUTE_FORCE_THRESHOLD, BRUTE_FORCE_WINDOW_SEC, "brute_force_burst")
@@ -119,8 +119,7 @@ def run(log_path):
     for a in alerts:
         print(f"[{a['severity'].upper():8s}] {a['rule']:24s} -> {json.dumps(a, default=str)}")
 
-    with open("alerts.json", "w") as f:
-        json.dump(alerts, f, indent=2, default=str)
+    write_json("alerts.json", alerts)
 
     return alerts
 
